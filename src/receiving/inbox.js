@@ -2,9 +2,10 @@ import { summarize, validateEnvelope } from '../protocol/envelope.js';
 import { clone, identifier, integer, lookup, requireCondition } from '../protocol/validation.js';
 
 export class Inbox {
-  constructor(state, registry) {
+  constructor(state, registry, capacity) {
     this.state = state;
     this.registry = registry;
+    this.capacity = capacity;
   }
 
   streamFor(device) {
@@ -45,6 +46,9 @@ export class Inbox {
         evidence: clone(evidence),
         reason,
       };
+    }
+    if (reason === 'CAPACITY_EXHAUSTED') {
+      this.capacity.recordRejection(summary.site);
     }
     return attempt;
   }
@@ -88,6 +92,15 @@ export class Inbox {
         || (later && later.capturedAt < summary.capturedAt)) {
       return this.rejected(summary, 'CAPTURE_ORDER_CONFLICT', now, auth.evidence, envelope);
     }
+    // Only a sequence that actually unblocks already accepted pending data is
+    // allowed past an exhausted quota; a normal stream at its cap is not.
+    const admission = this.capacity.admit(summary.site, ahead === 0 && current.pending > 0);
+    if (!admission.allowed) {
+      return this.rejected(summary, 'CAPACITY_EXHAUSTED', now, {
+        ...clone(auth.evidence),
+        ...clone(admission.details),
+      }, envelope);
+    }
     const record = {
       ...summary,
       id: this.state.nextRecord++,
@@ -97,9 +110,14 @@ export class Inbox {
       status: 'pending',
       releasedAt: null,
       releaseIndex: null,
+      retained: true,
+      obligations: [],
+      capacityOverflow: admission.overflow,
+      capacityBorrowed: admission.borrowed,
     };
     current.records[record.sequence] = record;
     current.pending++;
+    this.capacity.onAccepted(record);
     const released = this.releaseContiguous(current, now);
     return this.recordAttempt(summary, {
       outcome: 'accepted',
@@ -136,6 +154,7 @@ export class Inbox {
       stream.pending--;
       stream.lastCapturedAt = next.capturedAt;
       this.state.released.push({ device: stream.device, sequence: next.sequence });
+      this.capacity.onReleased(next);
       released.push({
         recordId: next.id,
         sequence: next.sequence,

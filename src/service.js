@@ -2,13 +2,15 @@ import { Store } from './storage/store.js';
 import { TrustRegistry } from './trust/registry.js';
 import { Inbox } from './receiving/inbox.js';
 import { Subscriptions } from './distribution/subscriptions.js';
+import { Capacity } from './capacity/policy.js';
 import { fields, instant, integer, identifier, requireCondition, clone } from './protocol/validation.js';
 
 function responsibilities(state) {
   const registry = new TrustRegistry(state);
-  const inbox = new Inbox(state, registry);
-  const subscriptions = new Subscriptions(state, registry, inbox);
-  return { registry, inbox, subscriptions, state };
+  const capacity = new Capacity(state, registry);
+  const inbox = new Inbox(state, registry, capacity);
+  const subscriptions = new Subscriptions(state, registry, inbox, capacity);
+  return { registry, inbox, subscriptions, capacity, state };
 }
 
 export class TelemetryLedger {
@@ -50,6 +52,14 @@ export class TelemetryLedger {
       const affectedSubscriptions = subscriptions.onSiteDisabled(site.id, now);
       return { site, affectedSubscriptions };
     });
+  }
+
+  configureCapacity(input) {
+    return this.change('configure-capacity', input, ({ capacity }, now) => capacity.configure(input, now));
+  }
+
+  capacity() {
+    return this.query(({ capacity }) => capacity.status());
   }
 
   ingest(envelope) {
@@ -134,7 +144,7 @@ export class TelemetryLedger {
   }
 
   status() {
-    return this.query(({ inbox, registry, subscriptions, state }) => ({
+    return this.query(({ inbox, registry, subscriptions, capacity, state }) => ({
       receiving: inbox.status(),
       sites: registry.listSites().map((site) => ({
         id: site.id,
@@ -146,8 +156,10 @@ export class TelemetryLedger {
         active: subscription.active,
         revision: subscription.revision,
         cursor: subscription.cursor,
+        positions: subscription.positions,
         activeLease: subscription.activeLease,
       })),
+      capacity: capacity.status(),
       audit: {
         count: state.audit.length,
         head: state.audit.at(-1)?.hash ?? null,

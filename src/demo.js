@@ -7,12 +7,12 @@ import { TelemetryLedger } from './service.js';
 import { PROTOCOL } from './protocol/envelope.js';
 import { jsonBytes } from './protocol/canonical.js';
 
-function sample(device, site, sequence, capturedAt, privateKey) {
+function sample(device, site, sequence, capturedAt, privateKey, keyId = 'factory-key') {
   const body = {
     protocol: PROTOCOL,
     device,
     site,
-    keyId: 'factory-key',
+    keyId,
     sequence,
     capturedAt,
     readings: [{
@@ -25,8 +25,7 @@ function sample(device, site, sequence, capturedAt, privateKey) {
   return { body, signature: sign(null, jsonBytes(body), privateKey).toString('base64') };
 }
 
-function configure(ledger, now, site, device) {
-  const keys = generateKeyPairSync('ed25519');
+function addSite(ledger, site) {
   ledger.registerSite({
     id: site,
     label: site,
@@ -38,15 +37,24 @@ function configure(ledger, now, site, device) {
       metrics: [{ metric: 'surface-temperature', unit: 'celsius', minimum: -10, maximum: 150 }],
     },
   });
+}
+
+function configureDevice(ledger, now, site, device, keyId) {
+  const keys = generateKeyPairSync('ed25519');
   ledger.registerDevice({
     id: device,
     site,
-    keyId: 'factory-key',
+    keyId,
     publicKey: keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
     validFrom: now - 120_000,
     validUntil: now + 120_000,
   });
   return keys.privateKey;
+}
+
+function configure(ledger, now, site, device) {
+  addSite(ledger, site);
+  return configureDevice(ledger, now, site, device, 'factory-key');
 }
 
 function demonstrate(path) {
@@ -55,6 +63,15 @@ function demonstrate(path) {
   const east = configure(ledger, now, 'east', 'east-sensor');
   const west = configure(ledger, now, 'west', 'west-sensor');
   ledger.registerSubscription({ id: 'forecast', label: 'Forecast service', sites: ['east', 'west'] });
+  ledger.registerSubscription({ id: 'east-report', label: 'East report', sites: ['east'] });
+  const capacity = ledger.configureCapacity({
+    expectedRevision: 0,
+    totalQuota: 8,
+    guarantees: { east: 3, west: 3 },
+    reason: 'Reserve minimum delivery capacity per site',
+  });
+  assert.equal(capacity.totalQuota, 8);
+  assert.equal(capacity.revision, 1);
 
   const delayed = ledger.ingest(sample('east-sensor', 'east', 2, now - 1000, east));
   assert.equal(delayed.status, 'pending');
@@ -83,6 +100,54 @@ function demonstrate(path) {
   assert.equal(receipt.received, 2);
   assert.equal(restarted.backlog('forecast').total, 0);
 
+  // After restart, exercise the retention quota with synthetic high/low traffic.
+  addSite(restarted, 'high');
+  addSite(restarted, 'low');
+  const high = configureDevice(restarted, now, 'high', 'high-sensor', 'high-key');
+  const low = configureDevice(restarted, now, 'low', 'low-sensor', 'low-key');
+  restarted.registerSubscription({ id: 'mixed', label: 'Mixed forecast', sites: ['high', 'low'] });
+  restarted.configureCapacity({
+    expectedRevision: 1,
+    totalQuota: 12,
+    guarantees: { high: 4, low: 2 },
+    reason: 'Split shared station capacity',
+  });
+  for (let sequence = 1; sequence <= 10; sequence++) {
+    restarted.ingest(sample('high-sensor', 'high', sequence, now - 3000 + sequence, high, 'high-key'));
+  }
+  restarted.ingest(sample('low-sensor', 'low', 1, now - 3000, low, 'low-key'));
+  const rejected = restarted.ingest(sample('high-sensor', 'high', 11, now, high, 'high-key'));
+  assert.equal(rejected.reason, 'CAPACITY_EXHAUSTED');
+  const borrowed = restarted.capacity();
+  assert.equal(borrowed.committed.sites.high.retained, 10);
+  assert.equal(borrowed.borrowing.borrowed, 6);
+  assert.equal(borrowed.borrowing.remaining, 0);
+
+  // One lease guarantees the quiet site a slice rather than burying it.
+  const mixed = restarted.lease({ id: 'mixed', maximum: 3, ttlMs: 500 });
+  const quietSlice = mixed.items.filter((item) => item.site === 'low');
+  assert.ok(quietSlice.length >= 1);
+  const mixedReceipt = restarted.ack({ id: 'mixed', leaseId: mixed.id, manifest: mixed.manifest });
+  assert.equal(mixedReceipt.returnedCapacity.high, 0);
+  // The next lease drains the remaining high backlog and returns the borrowed
+  // capacity as its records are acknowledged.
+  const drain = restarted.lease({ id: 'mixed', maximum: 10, ttlMs: 500 });
+  const drainReceipt = restarted.ack({ id: 'mixed', leaseId: drain.id, manifest: drain.manifest });
+  assert.equal(drainReceipt.returnedCapacity.high, 6);
+
+  // Borrowed capacity returns with acknowledgement; history stays readable.
+  const after = new TelemetryLedger(path, { clock: () => now });
+  const finalState = after.capacity();
+  assert.equal(finalState.borrowing.borrowed, 0);
+  assert.equal(finalState.committed.sites.high.borrowed, 0);
+  assert.equal(finalState.borrowing.borrowed, 0);
+  assert.equal(finalState.borrowing.remaining, 6);
+  assert.equal(after.record('high-sensor', 10).status, 'released');
+  assert.equal(after.record('high-sensor', 10).retained, false);
+  // The rejected decision is retained with evidence and can be queried.
+  assert.equal(after.quarantine(rejected.id).reason, 'CAPACITY_EXHAUSTED');
+  assert.equal(after.attempts({ outcome: 'rejected' }).length, 1);
+
   return {
     delayed,
     releasedAfterGap: recovered.released,
@@ -90,7 +155,10 @@ function demonstrate(path) {
     invalidatedLeases: changed.affectedSubscriptions,
     delivered: lease.payload.map(({ device, sequence, digest }) => ({ device, sequence, digest })),
     receipt,
-    state: restarted.status(),
+    capacityChange: capacity,
+    capacityRejected: rejected.reason,
+    capacityAfterRelease: finalState,
+    state: after.status(),
   };
 }
 

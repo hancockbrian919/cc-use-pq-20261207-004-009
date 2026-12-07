@@ -12,6 +12,8 @@ const operations = new Map([
   ['register-device', ['json', 'registerDevice']],
   ['revoke-device', ['json', 'revokeDevice']],
   ['disable-site', ['json', 'disableSite']],
+  ['configure-capacity', ['json', 'configureCapacity']],
+  ['capacity', ['none', 'capacity']],
   ['ingest', ['json', 'ingest']],
   ['ingest-batch', ['json', 'ingestBatch']],
   ['register-subscription', ['json', 'registerSubscription']],

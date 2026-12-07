@@ -8,10 +8,11 @@ const MAX_LEASE_MS = 60 * 60 * 1000;
 const MAX_RECORDS_PER_LEASE = 1000;
 
 export class Subscriptions {
-  constructor(state, registry, inbox) {
+  constructor(state, registry, inbox, capacity) {
     this.state = state;
     this.registry = registry;
     this.inbox = inbox;
+    this.capacity = capacity;
   }
 
   validateSites(sites) {
@@ -36,6 +37,7 @@ export class Subscriptions {
       createdAt: now,
       changedAt: now,
       cursor: 0,
+      positions: {},
       activeLease: null,
       receipts: [],
     };
@@ -65,10 +67,15 @@ export class Subscriptions {
       'CONFLICT', 'subscription state changed');
     const sites = this.validateSites(input.sites);
     // A subscription may narrow its scope. Adding sites requires a new subscription
-    // with a separate historical cursor so earlier eligible records cannot be skipped.
+    // with a separate acknowledgement history so earlier eligible records cannot be skipped.
     requireCondition(sites.every((site) => subscription.sites.includes(site)),
       'CONFLICT', 'scope can only be narrowed; use a new subscription to add sites');
     this.cancelActive(subscription, now, 'SCOPE_CHANGED');
+    const dropped = subscription.sites.filter((site) => !sites.includes(site));
+    for (const site of dropped) {
+      this.capacity.releaseSubscription(subscription, [site], 'SCOPE_REMOVED');
+      delete subscription.positions[site];
+    }
     subscription.sites = sites;
     subscription.revision++;
     subscription.changedAt = now;
@@ -83,6 +90,7 @@ export class Subscriptions {
     requireCondition(subscription.active && subscription.revision === input.expectedRevision,
       'CONFLICT', 'subscription state changed');
     this.cancelActive(subscription, now, 'SUBSCRIPTION_DISABLED');
+    this.capacity.releaseSubscription(subscription, subscription.sites, 'SUBSCRIPTION_DISABLED');
     subscription.active = false;
     subscription.disabledReason = input.reason;
     subscription.changedAt = now;
@@ -103,12 +111,17 @@ export class Subscriptions {
         invalidated.push(subscription.id);
       }
     }
+    this.capacity.releaseSite(site, 'SITE_DISABLED');
     return invalidated;
   }
 
   active(subscription) {
     return subscription.activeLease === null ? null
       : lookup(this.state.leases, subscription.activeLease, 'lease');
+  }
+
+  position(subscription, site) {
+    return subscription.positions[site] ?? 0;
   }
 
   cancelActive(subscription, now, reason) {
@@ -128,6 +141,78 @@ export class Subscriptions {
     }
   }
 
+  // Released records of a site that this subscription has not yet acknowledged.
+  // Positions are per site, so acknowledging a record in one site can never skip
+  // an unacknowledged record in another site.
+  candidates(subscription, site) {
+    const minimum = this.position(subscription, site);
+    const result = [];
+    for (const location of this.state.released) {
+      if (location.sequence === undefined) {
+        continue;
+      }
+      const record = this.state.streams[location.device].records[location.sequence];
+      if (record.site === site && record.releaseIndex > minimum) {
+        result.push(record);
+      }
+    }
+    return result;
+  }
+
+  // Within the maximum, every authorized site with data receives a slice before
+  // any busy site may take the remainder. Sites are interleaved in release order
+  // so a quiet site is not starved behind a backlog from another site.
+  grant(subscription, sites, maximum) {
+    const queues = {};
+    for (const site of sites) {
+      queues[site] = this.candidates(subscription, site);
+    }
+    const active = sites.filter((site) => queues[site].length > 0);
+    const counts = {};
+    for (const site of sites) {
+      counts[site] = 0;
+    }
+    const budget = Math.floor(maximum / sites.length);
+    let total = 0;
+    for (const site of active) {
+      counts[site] = Math.min(queues[site].length, budget);
+      total += counts[site];
+    }
+    // Each site with data is guaranteed at least one record when the maximum
+    // cannot cover one per site.
+    if (total < maximum) {
+      for (const site of active) {
+        if (counts[site] === 0 && total < maximum) {
+          counts[site] = 1;
+          total++;
+        }
+      }
+    }
+    // Share the remainder one record at a time across sites that still have data.
+    let progressing = true;
+    while (total < maximum && progressing) {
+      progressing = false;
+      for (const site of active) {
+        if (total >= maximum) {
+          break;
+        }
+        if (counts[site] < queues[site].length) {
+          counts[site]++;
+          total++;
+          progressing = true;
+        }
+      }
+    }
+    const chosen = [];
+    for (const site of sites) {
+      if (counts[site] > 0) {
+        chosen.push(...queues[site].slice(0, counts[site]));
+      }
+    }
+    chosen.sort((a, b) => a.releaseIndex - b.releaseIndex);
+    return { chosen, counts, queues };
+  }
+
   lease(input, now) {
     fields(input, ['id', 'maximum', 'ttlMs']);
     const subscription = this.find(input.id);
@@ -140,11 +225,11 @@ export class Subscriptions {
       return this.materialize(active);
     }
     const sites = this.effectiveSites(subscription);
-    const records = this.inbox.releasedAfter(subscription.cursor, sites, input.maximum);
-    if (!records.length) {
+    const { chosen, counts } = this.grant(subscription, sites, input.maximum);
+    if (!chosen.length) {
       return { status: 'empty', id: subscription.id, cursor: subscription.cursor };
     }
-    const items = records.map((record) => ({
+    const items = chosen.map((record) => ({
       recordId: record.id,
       device: record.device,
       site: record.site,
@@ -152,18 +237,25 @@ export class Subscriptions {
       digest: record.digest,
       releaseIndex: record.releaseIndex,
     }));
-    const end = items.at(-1).releaseIndex;
+    const highest = items.reduce((max, item) => Math.max(max, item.releaseIndex), 0);
+    const positionsFrom = {};
+    for (const site of sites) {
+      positionsFrom[site] = this.position(subscription, site);
+    }
     const lease = {
       id: randomUUID(),
       subscription: subscription.id,
       revision: subscription.revision,
       from: subscription.cursor,
-      through: end,
+      positionsFrom,
+      through: highest,
       createdAt: now,
       expiresAt: now + input.ttlMs,
       status: 'active',
       finishedAt: null,
       items,
+      allocation: clone(counts),
+      capacityReturned: {},
       manifest: digest(items),
     };
     this.state.leases[lease.id] = lease;
@@ -204,16 +296,43 @@ export class Subscriptions {
     const sites = this.effectiveSites(subscription);
     requireCondition(lease.items.every((item) => sites.includes(item.site)),
       'FORBIDDEN', 'lease contains inaccessible site');
+
+    const borrowedBefore = {};
+    for (const site of sites) {
+      borrowedBefore[site] = this.capacity.usage.borrowReturnedBySite[site] ?? 0;
+    }
+    for (const item of lease.items) {
+      this.capacity.settleItem(subscription.id, item);
+      subscription.positions[item.site] =
+        Math.max(this.position(subscription, item.site), item.releaseIndex);
+    }
+    const returned = {};
+    for (const site of sites) {
+      returned[site] = (this.capacity.usage.borrowReturnedBySite[site] ?? 0)
+        - (borrowedBefore[site] ?? 0);
+    }
+    lease.capacityReturned = clone(returned);
+
+    const positions = {};
+    let highest = subscription.cursor;
+    for (const site of sites) {
+      positions[site] = this.position(subscription, site);
+      highest = Math.max(highest, positions[site]);
+    }
     const receipt = {
       subscription: subscription.id,
       leaseId: lease.id,
       manifest: lease.manifest,
       previousCursor: subscription.cursor,
-      cursor: lease.through,
+      cursor: highest,
+      sites: clone(sites),
+      positions,
       received: lease.items.length,
+      allocation: clone(lease.allocation),
+      returnedCapacity: clone(returned),
       acknowledgedAt: now,
     };
-    subscription.cursor = lease.through;
+    subscription.cursor = highest;
     subscription.activeLease = null;
     subscription.receipts.push(clone(receipt));
     lease.status = 'acknowledged';
@@ -237,8 +356,7 @@ export class Subscriptions {
   }
 
   leaseMetadata(lease) {
-    const result = clone(lease);
-    return result;
+    return clone(lease);
   }
 
   history(id) {
@@ -253,24 +371,16 @@ export class Subscriptions {
     const sites = subscription.active ? this.effectiveSites(subscription) : [];
     const counts = {};
     for (const site of sites) {
-      let cursor = subscription.cursor;
-      let total = 0;
-      while (true) {
-        const page = this.inbox.releasedAfter(cursor, [site], MAX_RECORDS_PER_LEASE);
-        total += page.length;
-        if (page.length === 0) {
-          break;
-        }
-        cursor = page.at(-1).releaseIndex;
-      }
-      counts[site] = total;
+      counts[site] = this.candidates(subscription, site).length;
     }
     return {
       id: subscription.id,
       cursor: subscription.cursor,
       activeLease: subscription.activeLease,
+      positions: clone(subscription.positions),
       sites: counts,
       total: Object.values(counts).reduce((sum, value) => sum + value, 0),
+      outstanding: this.capacity.outstandingFor(subscription.id),
     };
   }
 }
